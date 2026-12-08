@@ -1,29 +1,34 @@
 import { prisma } from '../lib/prisma.js';
 import { getJson, setJson, del } from '../lib/cache.js';
 import { backfillAllIndices } from '../lib/searchIndexer.js';
+import { expiredBeforeWhere } from '../lib/cleanupCriteria.js';
+import { SEED_RETENTION_DAYS, seedRetentionCutoff } from '../lib/seedRetention.js';
 
 // DELETE expired jobs and services and their dependent records.
 // Query params:
 // - before: ISO date string; defaults to now
 // - dryRun: boolean; when true, only returns what would be deleted
 // - limit: number; optional max number of jobs/services to process
+// Seeded rows stay protected for SEED_RETENTION_DAYS after seededAt, whatever `before` is.
 export async function cleanupExpired(req, res, next) {
   try {
     const before = req.query.before ? new Date(req.query.before) : new Date();
     if (Number.isNaN(before.getTime())) return res.status(400).json({ success: false, status: 400, entity: 'maintenance', message: 'Invalid before date' });
     const dryRun = toBool(req.query.dryRun);
     const limit = req.query.limit ? Number(req.query.limit) : undefined;
+    const now = new Date();
+    const expiredWhere = expiredBeforeWhere(before, now);
 
     // Find expired jobs/services first
     const [expiredJobs, expiredServices] = await Promise.all([
       prisma.job.findMany({
-        where: { closingDate: { lte: before } },
+        where: expiredWhere,
         select: { id: true, slug: true, closingDate: true },
         take: limit,
         orderBy: { id: 'asc' },
       }),
       prisma.service.findMany({
-        where: { closingDate: { lte: before } },
+        where: expiredWhere,
         select: { id: true, slug: true, closingDate: true },
         take: limit,
         orderBy: { id: 'asc' },
@@ -40,6 +45,7 @@ export async function cleanupExpired(req, res, next) {
       const payload = {
         before,
         dryRun: true,
+        seedRetention: { days: SEED_RETENTION_DAYS, protectsSeededAfter: seedRetentionCutoff(now) },
         jobs: { count: jobIds.length, ids: jobIds },
         services: { count: serviceIds.length, ids: serviceIds },
       };

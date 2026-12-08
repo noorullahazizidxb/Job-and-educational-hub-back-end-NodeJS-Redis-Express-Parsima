@@ -48,6 +48,8 @@ npx prisma migrate deploy
 npx prisma db seed
 ```
 
+The seed is safe to re-run on a live database: it refreshes seed records in place, creates missing ones and leaves real user content alone. Seeded jobs and services stay open and are skipped by cleanup for 365 days ([maintenance](features/maintenance.md#seed-retention)).
+
 ## 3. API env
 
 Paste the rest from `.env.vercel.example` into the `jobs-hub-api` project. Required:
