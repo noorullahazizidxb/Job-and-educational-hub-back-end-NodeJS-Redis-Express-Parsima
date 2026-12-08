@@ -1,6 +1,7 @@
 import { prisma } from '../lib/prisma.js';
 import { reindexAfterCleanup } from '../lib/searchIndexer.js';
 import { notifyCompany, notifyUser } from '../lib/notify.js';
+import { closableWhere, purgeableWhere } from '../lib/cleanupCriteria.js';
 import { fileURLToPath } from 'url';
 import path from 'path';
 import fs from 'fs';
@@ -8,6 +9,7 @@ import fs from 'fs';
 // Two-phase cleanup:
 // Phase A: ensure expired items are marked closed (status = closed)
 // Phase B: permanently delete items that have been expired for more than 15 days
+// Both phases skip seeded rows still inside their retention window (see src/lib/seedRetention.js).
 
 const DAYS = Number(process.env.CLEANUP_AFTER_DAYS || 15);
 
@@ -20,25 +22,25 @@ function daysAgoDate(days) {
 export async function runCleanup(dryRun = false) {
   // Phase A: mark Jobs and Services past closingDate as closed
   const now = new Date();
-  const expiredWhere = { closingDate: { lt: now } };
+  const closeWhere = closableWhere(now);
 
   // Jobs: mark closed
-  const jobsToClose = await prisma.job.findMany({ where: { ...expiredWhere, status: { not: 'closed' } }, select: { id: true, closingDate: true, status: true } });
+  const jobsToClose = await prisma.job.findMany({ where: closeWhere, select: { id: true, closingDate: true, status: true } });
   if (!dryRun && jobsToClose.length) {
     await prisma.job.updateMany({ where: { id: { in: jobsToClose.map((j) => j.id) } }, data: { status: 'closed' } });
   }
 
   // Services: mark closed
-  const servicesToClose = await prisma.service.findMany({ where: { ...expiredWhere, status: { not: 'closed' } }, select: { id: true } });
+  const servicesToClose = await prisma.service.findMany({ where: closeWhere, select: { id: true } });
   if (!dryRun && servicesToClose.length) {
     await prisma.service.updateMany({ where: { id: { in: servicesToClose.map((s) => s.id) } }, data: { status: 'closed' } });
   }
 
   // Phase B: delete items whose closingDate is older than DAYS
-  const cutoff = daysAgoDate(DAYS);
+  const purgeWhere = purgeableWhere(daysAgoDate(DAYS), now);
 
   // Delete JobApplications for jobs that closed before cutoff
-  const jobsToArchive = await prisma.job.findMany({ where: { closingDate: { lt: cutoff } }, select: { id: true, title: true, companyId: true } });
+  const jobsToArchive = await prisma.job.findMany({ where: purgeWhere, select: { id: true, title: true, companyId: true } });
   const jobIdsToDelete = jobsToArchive.map((j) => j.id);
   let deletedJobAppIds = [];
   if (jobIdsToDelete.length) {
@@ -96,7 +98,7 @@ export async function runCleanup(dryRun = false) {
   }
 
   // Delete Services' applications for services closed before cutoff
-  const servicesToArchive = await prisma.service.findMany({ where: { closingDate: { lt: cutoff } }, select: { id: true, title: true, companyId: true } });
+  const servicesToArchive = await prisma.service.findMany({ where: purgeWhere, select: { id: true, title: true, companyId: true } });
   const serviceIdsToDelete = servicesToArchive.map((s) => s.id);
   let deletedServiceAppIds = [];
   if (serviceIdsToDelete.length) {
@@ -250,7 +252,7 @@ export async function runCleanup(dryRun = false) {
 
 // If run directly, execute once (dryRun=false) and exit
 if (process.argv[1] && process.argv[1].endsWith(path.basename(fileURLToPath(import.meta.url)))) {
-  (async () => {
+  void (async () => {
     const envDry = String(process.env.CLEANUP_DRY_RUN || '').toLowerCase();
     const dryRun = envDry === '1' || envDry === 'true' || envDry === 'yes';
     console.log('Starting daily cleanup (dryRun=' + dryRun + ')');
@@ -262,7 +264,8 @@ if (process.argv[1] && process.argv[1].endsWith(path.basename(fileURLToPath(impo
       process.exitCode = 2;
     } finally {
       await prisma.$disconnect();
-      process.exit(0);
+      // Keep the failure exit code set above so schedulers can see a failed run.
+      process.exit();
     }
   })();
 }

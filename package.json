@@ -28,7 +28,7 @@
     "deploy:vercel:all": "bash scripts/deploy-vercel-all.sh",
     "docker:up": "bash scripts/docker-up.sh",
     "dev:vercel": "node ./scripts/dev-vercel.mjs",
-    "test": "node --test test/"
+    "test": "node --test \"test/**/*.test.js\""
   },
   "dependencies": {
     "@elastic/elasticsearch": "^9.1.1",

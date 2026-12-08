@@ -50,6 +50,7 @@ model Job {
   contactEmail String?
   postedAt    DateTime @default(now())
   closingDate DateTime?
+  seededAt    DateTime? // null = real user content; seeded rows follow src/lib/seedRetention.js
   vacancies   Int?     @default(1)
   experience  ExperienceLevel?
   education   EducationLevel?
@@ -71,6 +72,7 @@ model Job {
 
   @@index([title, location, type])
   @@index([status, closingDate])
+  @@index([seededAt])
   @@index([companyId])
   @@index([cityId])
   @@index([postedAt])
@@ -198,6 +200,7 @@ model Service {
   contactEmail String?
   postedAt     DateTime     @default(now())
   closingDate  DateTime?
+  seededAt     DateTime? // null = real user content; seeded rows follow src/lib/seedRetention.js
   status       ServiceStatus @default(published)
   featured     Boolean      @default(false)
   createdAt    DateTime     @default(now())
@@ -205,6 +208,7 @@ model Service {
   applications ServiceApplication[]
 
   @@index([type, status, closingDate])
+  @@index([seededAt])
   @@index([companyId])
   @@index([cityId])
 }

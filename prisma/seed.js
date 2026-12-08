@@ -1,38 +1,57 @@
 import bcrypt from "bcryptjs";
 import fs from "fs";
 import path from "path";
+import {
+  addDays,
+  createEnsure,
+  createSeedTally,
+  seedLifecycle,
+  seedSlugWhere,
+  toSlug,
+} from "./seedHelpers.js";
 
 // Prisma 7 clients require a driver adapter, which the shared client already builds.
 const shared = await import(path.resolve(process.cwd(), "src/lib/prisma.js"));
 const prisma = shared.prisma;
 
-function toSlug(s) {
-  return s
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, "")
-    .trim()
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-");
+// Idempotent and safe to run against production: every record is looked up by a natural key
+// (slug, email, title) and refreshed in place or created when missing. Only seed-owned rows
+// are touched; real user content is never read for modification or deleted.
+
+const SEED_PASSWORD = "password123";
+const BULK_COMPANIES = { first: 11, last: 50 };
+const BULK_USERS = { first: 20, last: 50 };
+const BULK_JOBS = { first: 12, last: 50 };
+const BULK_SERVICES = { first: 11, last: 50 };
+
+const runStart = new Date();
+const lifecycle = seedLifecycle(runStart);
+const tally = createSeedTally();
+const ensure = createEnsure(prisma, tally);
+
+function range({ first, last }) {
+  return Array.from({ length: last - first + 1 }, (_, i) => first + i);
 }
 
-async function main() {
-  // Ensure uploads dir and copy sample PDFs for testing
+function copySamplePdfs() {
   const uploadsDir = path.resolve(process.cwd(), "uploads");
   if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
-  const sourceCv = path.resolve(process.cwd(), "cv.pdf");
-  const sourceCover = path.resolve(process.cwd(), "coverletter.pdf");
-  const destCv = path.join(uploadsDir, "cv.pdf");
-  const destCover = path.join(uploadsDir, "coverletter.pdf");
-  try {
-    if (fs.existsSync(sourceCv) && !fs.existsSync(destCv))
-      fs.copyFileSync(sourceCv, destCv);
-  } catch {}
-  try {
-    if (fs.existsSync(sourceCover) && !fs.existsSync(destCover))
-      fs.copyFileSync(sourceCover, destCover);
-  } catch {}
-  // Cities
-  const citiesData = [
+  const files = {};
+  for (const name of ["cv.pdf", "coverletter.pdf"]) {
+    const source = path.resolve(process.cwd(), name);
+    const dest = path.join(uploadsDir, name);
+    try {
+      if (fs.existsSync(source) && !fs.existsSync(dest)) fs.copyFileSync(source, dest);
+    } catch {
+      // Sample PDFs are optional; applications fall back to no attachment.
+    }
+    files[name] = fs.existsSync(dest) ? `/uploads/${name}` : null;
+  }
+  return { cvUrl: files["cv.pdf"], coverLetter: files["coverletter.pdf"] };
+}
+
+async function seedCities() {
+  const cities = [
     { name: "Kabul", province: "Kabul", country: "Afghanistan" },
     { name: "Herat", province: "Herat", country: "Afghanistan" },
     { name: "Mazar-i-Sharif", province: "Balkh", country: "Afghanistan" },
@@ -44,296 +63,197 @@ async function main() {
     { name: "Maimana", province: "Faryab", country: "Afghanistan" },
     { name: "Sheberghan", province: "Jowzjan", country: "Afghanistan" },
   ];
-  for (const c of citiesData) {
-    const existing = await prisma.city.findFirst({
-      where: { name: c.name, country: c.country },
-    });
-    if (existing) {
-      await prisma.city.update({ where: { id: existing.id }, data: c });
-    } else {
-      await prisma.city.create({ data: c });
-    }
+  const rows = [];
+  for (const city of cities) {
+    rows.push(
+      await ensure("city", { name: city.name, country: city.country }, { create: city, update: city }),
+    );
   }
+  // Jobs and services rotate through the three largest cities.
+  return rows.slice(0, 3);
+}
 
-  // Categories (ensure at least 10)
-  const categories = [
-    "Engineering",
-    "Design",
-    "Marketing",
-    "Finance",
-    "HR",
-    "Sales",
-    "Operations",
-    "Support",
-    "Legal",
-    "IT",
-  ];
-  for (const name of categories) {
+async function seedCategories() {
+  const names = ["Engineering", "Design", "Marketing", "Finance", "HR", "Sales", "Operations", "Support", "Legal", "IT"];
+  const categories = [];
+  for (const name of names) {
     const slug = toSlug(name);
-    await prisma.category.upsert({
-      where: { slug },
-      update: { name },
-      create: { name, slug },
-    });
+    categories.push(await ensure("category", { slug }, { create: { name, slug }, update: { name } }));
   }
+  return categories;
+}
 
-  // Get categories map (slug -> id)
-  const categoryRows = await prisma.category.findMany();
-  const categoryBySlug = Object.fromEntries(
-    categoryRows.map((c) => [c.slug, c.id]),
-  );
+const LOGO_URLS = [
+  "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcToIq3KIVyxaLMZ1w4Y-FrZDpw4TU5Kvv1i3g&s",
+  "https://www.allrecipes.com/thmb/wyo41T1opm7uI0jUj6iVkwsicYQ=/750x0/filters:no_upscale():max_bytes(150000):strip_icc():format(webp)/AR-Coke-4x3-4-68e225a056314b0a8a0b549f433f0b81.jpg",
+  "https://images.seeklogo.com/logo-png/49/1/ariana-afghan-airlines-logo-png_seeklogo-497725.png",
+  "https://upload.wikimedia.org/wikipedia/commons/4/44/Logo_2013_Google.png",
+];
 
-  // Admin user (allow overriding via env vars for local/dev)
-  const adminEmail = process.env.ADMIN_EMAIL || "admin@example.com";
-  const adminPass = process.env.ADMIN_PASSWORD || "password123";
-  const adminHash = await bcrypt.hash(adminPass, 10);
-  await prisma.user.upsert({
-    where: { email: adminEmail },
-    update: { role: "admin" },
-    create: {
-      email: adminEmail,
-      passwordHash: adminHash,
-      role: "admin",
-      name: "Site Admin",
-      about: "Administrator account",
-      skills: null,
-      phone: null,
-      address: null,
-    },
-  });
-
-  // Companies + company users (ensure at least 10 companies)
-  // Reusable logo URLs provided by the user
-  const logoUrls = [
-    "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcToIq3KIVyxaLMZ1w4Y-FrZDpw4TU5Kvv1i3g&s",
-    "https://www.allrecipes.com/thmb/wyo41T1opm7uI0jUj6iVkwsicYQ=/750x0/filters:no_upscale():max_bytes(150000):strip_icc():format(webp)/AR-Coke-4x3-4-68e225a056314b0a8a0b549f433f0b81.jpg",
-    "https://images.seeklogo.com/logo-png/49/1/ariana-afghan-airlines-logo-png_seeklogo-497725.png",
-    // shortened: replaced inlined base64 logos with remote image URLs to avoid DB column overflow
-    "https://upload.wikimedia.org/wikipedia/commons/4/44/Logo_2013_Google.png",
-  ];
-  const company = await prisma.company.upsert({
-    where: { slug: "acme-corp" },
-    update: { name: "Acme Corp", logoUrl: logoUrls[0] },
-    create: {
+function companyDefinitions() {
+  const named = [
+    {
       name: "Acme Corp",
       slug: "acme-corp",
       website: "https://acme.example.com",
-      logoUrl: logoUrls[0],
       industry: "Technology",
       size: "51-200",
       about: "We build awesome stuff.",
       description: "Longer description about Acme.",
       address: "123 Main St",
     },
-  });
-
-  const moreCompanies = [
-    "Globex Corporation",
-    "Initech",
-    "Umbrella Corp",
-    "Stark Industries",
-    "Wayne Enterprises",
-    "Hooli",
-    "Soylent Corp",
-    "Cyberdyne Systems",
-    "Wonka Industries",
-  ];
-  const companies = [company];
-  for (const name of moreCompanies) {
-    const slug = toSlug(name);
-    const c = await prisma.company.upsert({
-      where: { slug },
-      update: { name, logoUrl: logoUrls[companies.length % logoUrls.length] },
-      create: {
+    ...["Globex Corporation", "Initech", "Umbrella Corp", "Stark Industries", "Wayne Enterprises", "Hooli", "Soylent Corp", "Cyberdyne Systems", "Wonka Industries"].map(
+      (name) => ({
         name,
-        slug,
-        website: `https://${slug}.example.com`,
-        logoUrl: logoUrls[companies.length % logoUrls.length],
+        slug: toSlug(name),
+        website: `https://${toSlug(name)}.example.com`,
         industry: "Technology",
         size: "11-50",
         about: `${name} about`,
         description: `${name} description`,
         address: "Some Street",
-      },
-    });
-    companies.push(c);
-  }
-
-  const companyEmail = "company@example.com";
-  const companyHash = await bcrypt.hash("password123", 10);
-  await prisma.user.upsert({
-    where: { email: companyEmail },
-    update: { role: "company", companyId: company.id },
-    create: {
-      email: companyEmail,
-      passwordHash: companyHash,
-      role: "company",
-      name: "Acme HR",
-      companyId: company.id,
-      about: "HR contact for Acme",
-      skills: null,
-      phone: "020000000",
-      address: "123 Main St",
-    },
-  });
-  // Additional company users for the other companies
-  let idxCompany = 1;
-  for (let i = 1; i < companies.length; i++) {
-    const c = companies[i];
-    const email = `company${i}@example.com`;
-    const hash = await bcrypt.hash("password123", 10);
-    await prisma.user.upsert({
-      where: { email },
-      update: { role: "company", companyId: c.id },
-      create: {
-        email,
-        passwordHash: hash,
-        role: "company",
-        name: `HR ${c.name}`,
-        companyId: c.id,
-        about: `HR for ${c.name}`,
-        skills: null,
-        phone: null,
-        address: null,
-      },
-    });
-    idxCompany++;
-  }
-
-  // Add common users to reach at least 10 users total
-  for (let i = 1; i <= 8; i++) {
-    const email = `user${i}@example.com`;
-    const hash = await bcrypt.hash("password123", 10);
-    await prisma.user.upsert({
-      where: { email },
-      update: { name: `User ${i}` },
-      create: {
-        email,
-        passwordHash: hash,
-        role: "common",
-        name: `User ${i}`,
-        about: `I am User ${i}`,
-        skills: "communication,teamwork",
-        phone: null,
-        address: null,
-      },
-    });
-  }
-
-  // Resolve cities for referencing in jobs
-  const cityKabul = await prisma.city.findFirst({ where: { name: "Kabul" } });
-  const cityHerat = await prisma.city.findFirst({ where: { name: "Herat" } });
-  const cityMazar = await prisma.city.findFirst({
-    where: { name: "Mazar-i-Sharif" },
-  });
-
-  // A sample job (complete attributes)
-  const job = await prisma.job.upsert({
-    where: { slug: "frontend-developer-acme" },
-    update: {
-      title: "Frontend Developer",
-      type: "full_time",
-      location: "Kabul",
-      salaryMin: 800,
-      salaryMax: 2000,
-      currency: "USD",
-      description:
-        "Build and ship UI for our core product using React and Tailwind.",
-      skills: "React, TypeScript, Tailwind, REST",
-      benefits: "Health Insurance,Paid Time Off,Remote Work",
-      applyEmail: "careers@acme.example.com",
-      contactEmail: "hr@acme.example.com",
-      closingDate: new Date(Date.now() + 45 * 24 * 60 * 60 * 1000),
-      vacancies: 2,
-      experience: "mid",
-      education: "bachelor",
-      gender: "any",
-      orgType: "private",
-      status: "published",
-      featured: true,
-      featuredUntil: new Date(Date.now() + 15 * 24 * 60 * 60 * 1000),
-      cityId: cityKabul?.id || null,
-    },
-    create: {
-      slug: "frontend-developer-acme",
-      title: "Frontend Developer",
-      type: "full_time",
-      location: "Kabul",
-      salaryMin: 800,
-      salaryMax: 2000,
-      currency: "USD",
-      description:
-        "Build and ship UI for our core product using React and Tailwind.",
-      skills: "React, TypeScript, Tailwind, REST",
-      benefits: "Health Insurance,Paid Time Off,Remote Work",
-      applyEmail: "careers@acme.example.com",
-      contactEmail: "hr@acme.example.com",
-      postedAt: new Date(),
-      closingDate: new Date(Date.now() + 45 * 24 * 60 * 60 * 1000),
-      vacancies: 2,
-      experience: "mid",
-      education: "bachelor",
-      gender: "any",
-      orgType: "private",
-      status: "published",
-      featured: true,
-      featuredUntil: new Date(Date.now() + 15 * 24 * 60 * 60 * 1000),
-      cityId: cityKabul?.id || null,
-      companyId: company.id,
-    },
-  });
-
-  // Ensure primary job has many-to-many categories (e.g., Engineering, IT)
-  if (job) {
-    const desiredCats = ["engineering", "it"];
-    const desiredIds = desiredCats
-      .map((s) => categoryBySlug[s])
-      .filter(Boolean);
-    for (const cid of desiredIds) {
-      await prisma.jobCategory.upsert({
-        where: { jobId_categoryId: { jobId: job.id, categoryId: cid } },
-        update: {},
-        create: { jobId: job.id, categoryId: cid },
-      });
-    }
-  }
-
-  // Create 10 additional complete jobs for testing (distributed across companies)
-  const jobTypes = [
-    "full_time",
-    "part_time",
-    "contract",
-    "internship",
-    "temporary",
-    "remote",
+      }),
+    ),
   ];
+  const bulk = range(BULK_COMPANIES).map((i) => {
+    const name = `Seed Company ${i}`;
+    return {
+      name,
+      slug: toSlug(name),
+      website: `https://${toSlug(name)}.example.com`,
+      industry: "Services",
+      size: "11-50",
+      about: `${name} about`,
+      description: `${name} description`,
+      address: "Seed Address",
+    };
+  });
+  return [...named, ...bulk].map((company, index) => ({
+    ...company,
+    logoUrl: LOGO_URLS[index % LOGO_URLS.length],
+  }));
+}
+
+async function seedCompanies() {
+  const companies = [];
+  for (const company of companyDefinitions()) {
+    companies.push(
+      await ensure("company", seedSlugWhere(company.slug, "name", company.name), {
+        create: company,
+        update: { name: company.name, logoUrl: company.logoUrl },
+      }),
+    );
+  }
+  return companies;
+}
+
+async function seedUsers(companies) {
+  const seedHash = await bcrypt.hash(SEED_PASSWORD, 10);
+  // Existing accounts keep their password: `update` never touches passwordHash.
+  const ensureUser = (email, create, update) =>
+    ensure("user", { email }, { create: { email, passwordHash: seedHash, ...create }, update });
+
+  const adminEmail = process.env.ADMIN_EMAIL || "admin@example.com";
+  const adminPass = process.env.ADMIN_PASSWORD || SEED_PASSWORD;
+  const admin = await ensure(
+    "user",
+    { email: adminEmail },
+    {
+      create: {
+        email: adminEmail,
+        passwordHash: await bcrypt.hash(adminPass, 10),
+        role: "admin",
+        name: "Site Admin",
+        about: "Administrator account",
+      },
+      update: { role: "admin" },
+    },
+  );
+
+  const [acme, ...otherCompanies] = companies;
+  const users = [
+    await ensureUser(
+      "company@example.com",
+      { role: "company", name: "Acme HR", companyId: acme.id, about: "HR contact for Acme", phone: "020000000", address: "123 Main St" },
+      { role: "company", companyId: acme.id },
+    ),
+  ];
+  for (const [index, company] of otherCompanies.slice(0, 9).entries()) {
+    users.push(
+      await ensureUser(
+        `company${index + 1}@example.com`,
+        { role: "company", name: `HR ${company.name}`, companyId: company.id, about: `HR for ${company.name}` },
+        { role: "company", companyId: company.id },
+      ),
+    );
+  }
+  for (let i = 1; i <= 8; i++) {
+    users.push(
+      await ensureUser(
+        `user${i}@example.com`,
+        { role: "common", name: `User ${i}`, about: `I am User ${i}`, skills: "communication,teamwork" },
+        { name: `User ${i}` },
+      ),
+    );
+  }
+  for (const i of range(BULK_USERS)) {
+    const companyId = i % 3 === 0 ? companies[i % companies.length].id : null;
+    users.push(
+      await ensureUser(`seeduser${i}@example.com`, {
+        role: companyId ? "company" : "common",
+        name: `Seed User ${i}`,
+        companyId,
+      }),
+    );
+  }
+  return { admin, adminEmail, users };
+}
+
+function jobDefinitions({ companies, cities, categories }) {
+  const types = ["full_time", "part_time", "contract", "internship", "temporary", "remote"];
   const experiences = ["entry", "mid", "senior", "lead"];
   const educations = ["diploma", "bachelor", "master"];
-  const cities = [cityKabul, cityHerat, cityMazar].filter(Boolean);
-  const categorySlugs = Object.keys(categoryBySlug);
+  const [acme] = companies;
+  const [kabul] = cities;
 
-  for (let i = 1; i <= 10; i++) {
-    const title = `Seed Job ${i}`;
-    const slug = toSlug(`${title}-acme`);
-    const type = jobTypes[i % jobTypes.length];
-    const exp = experiences[i % experiences.length];
-    const edu = educations[i % educations.length];
+  const primary = {
+    slug: "frontend-developer-acme",
+    data: {
+      title: "Frontend Developer",
+      type: "full_time",
+      location: "Kabul",
+      salaryMin: 800,
+      salaryMax: 2000,
+      currency: "USD",
+      description: "Build and ship UI for our core product using React and Tailwind.",
+      skills: "React, TypeScript, Tailwind, REST",
+      benefits: "Health Insurance,Paid Time Off,Remote Work",
+      applyEmail: "careers@acme.example.com",
+      contactEmail: "hr@acme.example.com",
+      postedAt: runStart,
+      vacancies: 2,
+      experience: "mid",
+      education: "bachelor",
+      gender: "any",
+      orgType: "private",
+      featured: true,
+      featuredUntil: addDays(runStart, 15),
+      cityId: kabul?.id ?? null,
+      companyId: acme.id,
+    },
+    categoryIds: categories.filter((c) => ["engineering", "it"].includes(c.slug)).map((c) => c.id),
+  };
+
+  const detailed = range({ first: 1, last: 10 }).map((i) => {
+    const slug = toSlug(`Seed Job ${i}-acme`);
     const city = cities[i % cities.length];
-    const location = city?.name || "Kabul";
-    const catSlug = categorySlugs[i % categorySlugs.length];
-    const catId = categoryBySlug[catSlug];
-    const postedAt = new Date(Date.now() - i * 24 * 60 * 60 * 1000);
     const featured = i % 3 === 0;
-    const featuredUntil = featured
-      ? new Date(Date.now() + 14 * 24 * 60 * 60 * 1000)
-      : null;
-
-    const created = await prisma.job.upsert({
-      where: { slug },
-      update: {
-        title,
-        type,
-        location,
+    return {
+      slug,
+      data: {
+        title: `Seed Job ${i}`,
+        type: types[i % types.length],
+        location: city?.name || "Kabul",
         salaryMin: 400 + i * 50,
         salaryMax: 1000 + i * 80,
         currency: "USD",
@@ -342,257 +262,195 @@ async function main() {
         benefits: "Health Insurance,Paid Time Off,Annual Bonus,Remote Work",
         applyUrl: `https://acme.example.com/jobs/${slug}`,
         contactEmail: "hr@acme.example.com",
-        postedAt,
-        closingDate: new Date(Date.now() + (20 + i) * 24 * 60 * 60 * 1000),
+        postedAt: addDays(runStart, -i),
         vacancies: (i % 4) + 1,
-        experience: exp,
-        education: edu,
+        experience: experiences[i % experiences.length],
+        education: educations[i % educations.length],
         gender: "any",
         orgType: "private",
-        status: "published",
         featured,
-        featuredUntil,
-        cityId: city?.id || null,
+        featuredUntil: featured ? addDays(runStart, 14) : null,
+        cityId: city?.id ?? null,
         companyId: companies[i % companies.length].id,
       },
-      create: {
-        slug,
+      categoryIds: range({ first: 0, last: i % 3 }).map((offset) => categories[(i + offset) % categories.length].id),
+    };
+  });
+
+  const bulk = range(BULK_JOBS).map((n) => {
+    const title = `Bulk Seed Job ${n}`;
+    const slug = toSlug(title);
+    const city = cities[n % cities.length];
+    return {
+      slug,
+      data: {
         title,
-        type,
-        location,
-        salaryMin: 400 + i * 50,
-        salaryMax: 1000 + i * 80,
+        type: types[n % types.length],
+        location: city?.name || "Kabul",
+        salaryMin: 300 + n * 10,
+        salaryMax: 800 + n * 10,
         currency: "USD",
-        description: `Comprehensive seeded job ${i} for testing all attributes and listings.`,
-        skills: "JavaScript,Node.js,SQL,Docker",
-        benefits: "Health Insurance,Paid Time Off,Annual Bonus,Remote Work",
-        applyUrl: `https://acme.example.com/jobs/${slug}`,
-        contactEmail: "hr@acme.example.com",
-        postedAt,
-        closingDate: new Date(Date.now() + (20 + i) * 24 * 60 * 60 * 1000),
-        vacancies: (i % 4) + 1,
-        experience: exp,
-        education: edu,
+        description: `Bulk seeded job ${n}`,
+        skills: "Node.js,SQL",
+        applyUrl: `https://example.com/jobs/${slug}`,
+        postedAt: runStart,
+        vacancies: 1,
+        experience: experiences[n % experiences.length],
+        education: educations[n % educations.length],
         gender: "any",
         orgType: "private",
-        status: "published",
-        featured,
-        featuredUntil,
-        cityId: city?.id || null,
-        companyId: companies[i % companies.length].id,
+        featured: n % 5 === 0,
+        cityId: city?.id ?? null,
+        companyId: companies[n % companies.length].id,
       },
-    });
+      categoryIds: [categories[n % categories.length].id],
+    };
+  });
 
-    // Attach 1-3 categories per job via many-to-many
-    const howMany = (i % 3) + 1;
-    const shuffled = [...categorySlugs]
-      .sort(() => 0.5 - Math.random())
-      .slice(0, howMany);
-    for (const s of shuffled) {
-      const cId = categoryBySlug[s];
-      if (!cId) continue;
-      await prisma.jobCategory.upsert({
-        where: { jobId_categoryId: { jobId: created.id, categoryId: cId } },
-        update: {},
-        create: { jobId: created.id, categoryId: cId },
-      });
+  return [primary, ...detailed, ...bulk];
+}
+
+async function seedJobs(context) {
+  const seedCompanyIds = context.companies.map((c) => c.id);
+  const jobs = [];
+  for (const { slug, data, categoryIds } of jobDefinitions(context)) {
+    const refreshed = { ...data, ...lifecycle, status: "published" };
+    const job = await ensure(
+      "job",
+      { AND: [seedSlugWhere(slug, "title", data.title), { companyId: { in: seedCompanyIds } }] },
+      { create: { slug, ...refreshed }, update: refreshed },
+    );
+    for (const categoryId of categoryIds) {
+      await ensure("jobCategory", { jobId: job.id, categoryId }, { create: { jobId: job.id, categoryId } });
     }
+    jobs.push(job);
   }
+  return jobs;
+}
 
-  // Seed job reviews (ensure at least 10)
-  const jobsForReviews = await prisma.job.findMany({
-    take: 10,
-    orderBy: { id: "asc" },
-  });
-  const users = await prisma.user.findMany({
-    where: { role: "common" },
-    take: 10,
-  });
-  let ratingBase = 3;
-  // Create at least 10 job reviews. Since unique(jobId,userId) was removed, create new reviews freely.
-  let totalReviews = 0;
-  for (const j of jobsForReviews) {
-    // create between 1 and 3 reviews per job depending on users available
-    const howMany = Math.min(3, Math.max(1, Math.floor(Math.random() * 3) + 1));
-    for (let u = 0; u < howMany && u < users.length; u++) {
-      const user = users[u];
-      try {
-        await prisma.jobReview.create({
-          data: {
-            jobId: j.id,
-            userId: user.id,
-            rating: ((ratingBase + u) % 5) + 1,
-            comment: `Seeded review ${u + 1} for job ${j.slug}`,
-          },
-        });
-        totalReviews++;
-      } catch (err) {
-        // ignore individual failures
-      }
-    }
-    ratingBase++;
-  }
-
-  // If for some reason we created fewer than 10 reviews, add more using random jobs/users
-  if (totalReviews < 10) {
-    const allJobs = await prisma.job.findMany({ take: 50 });
-    const allUsers = await prisma.user.findMany({ take: 50 });
-    while (totalReviews < 10 && allJobs.length && allUsers.length) {
-      const j = allJobs[Math.floor(Math.random() * allJobs.length)];
-      const u = allUsers[Math.floor(Math.random() * allUsers.length)];
-      try {
-        await prisma.jobReview.create({
-          data: {
-            jobId: j.id,
-            userId: u.id,
-            rating: Math.floor(Math.random() * 5) + 1,
-            comment: `Extra seeded review for job ${j.slug}`,
-          },
-        });
-        totalReviews++;
-      } catch {}
-    }
-  }
-
-  // Seed Notifications: broadcast to all common users, broadcast to all company users, and specific recipients
-  const adminUser = await prisma.user.findUnique({
-    where: { email: adminEmail },
-  });
-  const commonUsers = await prisma.user.findMany({
-    where: { role: "common" },
-    take: 50,
-  });
-  const companyUsers = await prisma.user.findMany({
-    where: { role: "company" },
-    take: 50,
-  });
-  const someSpecificUsers = [
-    commonUsers[0],
-    commonUsers[1],
-    companyUsers[0],
-  ].filter(Boolean);
-  const someCompanies = await prisma.company.findMany({ take: 3 });
-
-  // 1) Broadcast to all common users
-  try {
-    const notifCommon = await prisma.notification.create({
-      data: {
-        title: "Welcome commons",
-        body: "Hello common users — this is a broadcast message.",
-        link: null,
-        createdById: adminUser?.id || null,
-        targetAll: false,
-        targetRole: "common",
-      },
-    });
-    if (commonUsers.length) {
-      await prisma.notificationRecipient.createMany({
-        data: commonUsers.map((u) => ({
-          notificationId: notifCommon.id,
-          userId: u.id,
-        })),
-        skipDuplicates: true,
-      });
-    }
-  } catch {}
-
-  // 2) Broadcast to all company users
-  try {
-    const notifCompany = await prisma.notification.create({
-      data: {
-        title: "Welcome companies",
-        body: "Hello company users — important update for organizations.",
-        link: null,
-        createdById: adminUser?.id || null,
-        targetAll: false,
-        targetRole: "company",
-      },
-    });
-    if (companyUsers.length) {
-      await prisma.notificationRecipient.createMany({
-        data: companyUsers.map((u) => ({
-          notificationId: notifCompany.id,
-          userId: u.id,
-        })),
-        skipDuplicates: true,
-      });
-    }
-  } catch {}
-
-  // 3) Specific recipients: chosen users and companies
-  try {
-    const notifSpecific = await prisma.notification.create({
-      data: {
-        title: "Direct message",
-        body: "This notification was sent to specific recipients only.",
-        link: "https://example.com/special",
-        createdById: adminUser?.id || null,
-        targetAll: false,
-        targetRole: null,
-      },
-    });
-    const creates = [
-      ...someSpecificUsers.map((u) => ({
-        notificationId: notifSpecific.id,
-        userId: u.id,
-      })),
-      ...someCompanies.map((c) => ({
-        notificationId: notifSpecific.id,
-        companyId: c.id,
-      })),
-    ];
-    if (creates.length) {
-      await prisma.notificationRecipient.createMany({
-        data: creates,
-        skipDuplicates: true,
-      });
-    }
-  } catch {}
-
-  // Seed at least 10 services
-  const service = await prisma.service.upsert({
-    where: { slug: "acme-scholarship-2025" },
-    update: { title: "Acme Scholarship 2025" },
-    create: {
+function serviceDefinitions({ companies, cities }) {
+  const [acme] = companies;
+  const acmeService = { organization: "Acme Foundation", companyId: acme.id, country: "Afghanistan", postedAt: runStart };
+  const primary = {
+    slug: "acme-scholarship-2025",
+    data: {
+      ...acmeService,
       type: "scholarship",
       title: "Acme Scholarship 2025",
-      slug: "acme-scholarship-2025",
       description: "Scholarship details...",
-      organization: "Acme Foundation",
-      companyId: company.id,
-      country: "Afghanistan",
       category: "STEM",
       tags: "scholarship,education",
       eligibility: "Undergrad",
-      status: "published",
     },
-  });
-
-  // Additional services
-  for (let i = 1; i <= 9; i++) {
-    const sSlug = `acme-scholarship-2025-${i}`;
-    await prisma.service.upsert({
-      where: { slug: sSlug },
-      update: { title: `Acme Scholarship 2025 #${i}` },
-      create: {
-        type: i % 2 === 0 ? "procurement" : "scholarship",
-        title: `Acme ${i % 2 === 0 ? "Procurement" : "Scholarship"} ${2025}`,
-        slug: sSlug,
-        description: "Seeded service for testing.",
-        organization: "Acme Foundation",
-        companyId: company.id,
+  };
+  const named = range({ first: 1, last: 9 }).map((i) => ({
+    slug: `acme-scholarship-2025-${i}`,
+    data: {
+      ...acmeService,
+      type: i % 2 === 0 ? "procurement" : "scholarship",
+      title: `Acme Scholarship 2025 #${i}`,
+      description: "Seeded service for testing.",
+      category: i % 2 === 0 ? "IT" : "Education",
+      tags: "seed,test",
+      eligibility: "Open",
+    },
+  }));
+  const types = ["procurement", "scholarship"];
+  const bulk = range(BULK_SERVICES).map((n) => {
+    const title = `Bulk Seed Service ${n}`;
+    return {
+      slug: toSlug(title),
+      data: {
+        title,
+        type: types[n % types.length],
+        description: `Bulk seeded service ${n}`,
+        organization: `Org ${n}`,
+        companyId: companies[n % companies.length].id,
+        cityId: cities[n % cities.length]?.id ?? null,
         country: "Afghanistan",
-        category: i % 2 === 0 ? "IT" : "Education",
-        tags: "seed,test",
+        category: "General",
+        tags: "seed",
         eligibility: "Open",
-        status: "published",
+        postedAt: runStart,
       },
+    };
+  });
+  return [primary, ...named, ...bulk];
+}
+
+async function seedServices(context) {
+  const seedCompanyIds = context.companies.map((c) => c.id);
+  const services = [];
+  for (const { slug, data } of serviceDefinitions(context)) {
+    const refreshed = { ...data, ...lifecycle, status: "published" };
+    services.push(
+      await ensure(
+        "service",
+        { AND: [seedSlugWhere(slug, "title", data.title), { companyId: { in: seedCompanyIds } }] },
+        { create: { slug, ...refreshed }, update: refreshed },
+      ),
+    );
+  }
+  return services;
+}
+
+async function seedReviews(jobs, users) {
+  const reviewers = users.filter((u) => u.role === "common");
+  for (const [index, job] of jobs.slice(0, 10).entries()) {
+    const howMany = Math.min((index % 3) + 1, reviewers.length);
+    for (let u = 0; u < howMany; u++) {
+      const review = {
+        jobId: job.id,
+        userId: reviewers[u].id,
+        comment: `Seeded review ${u + 1} for job ${job.slug}`,
+      };
+      await ensure("jobReview", review, { create: { ...review, rating: ((3 + index + u) % 5) + 1 } });
+    }
+  }
+}
+
+async function seedNotification(data, recipients) {
+  const existing = await prisma.notification.findFirst({
+    where: { title: data.title, createdById: data.createdById },
+    select: { id: true },
+  });
+  if (existing) {
+    tally.record("notification", "unchanged");
+    return;
+  }
+  const notification = await prisma.notification.create({ data });
+  tally.record("notification", "created");
+  if (recipients.length) {
+    await prisma.notificationRecipient.createMany({
+      data: recipients.map((recipient) => ({ notificationId: notification.id, ...recipient })),
     });
   }
+}
 
-  // Seed at least 10 advertisements
-  // Reusable advertisement image URLs to populate ad records
-  const adImageUrls = [
+async function seedNotifications(admin, users, companies) {
+  // Recipients are seed accounts only, so a reseed never notifies real users.
+  const common = users.filter((u) => u.role === "common");
+  const companyUsers = users.filter((u) => u.role === "company");
+  const base = { createdById: admin.id, targetAll: false };
+  await seedNotification(
+    { ...base, title: "Welcome commons", body: "Hello common users — this is a broadcast message.", targetRole: "common" },
+    common.map((u) => ({ userId: u.id })),
+  );
+  await seedNotification(
+    { ...base, title: "Welcome companies", body: "Hello company users — important update for organizations.", targetRole: "company" },
+    companyUsers.map((u) => ({ userId: u.id })),
+  );
+  await seedNotification(
+    { ...base, title: "Direct message", body: "This notification was sent to specific recipients only.", link: "https://example.com/special" },
+    [
+      ...[common[0], common[1], companyUsers[0]].filter(Boolean).map((u) => ({ userId: u.id })),
+      ...companies.slice(0, 3).map((c) => ({ companyId: c.id })),
+    ],
+  );
+}
+
+async function seedAdvertisements() {
+  const imageUrls = [
     "https://images.unsplash.com/photo-1508830524289-0adcbe822b40?auto=format&fit=crop&w=1200&q=80",
     "https://images.unsplash.com/photo-1491553895911-0055eca6402d?auto=format&fit=crop&w=1200&q=80",
     "https://images.unsplash.com/photo-1506765515384-028b60a970df?auto=format&fit=crop&w=1200&q=80",
@@ -602,354 +460,73 @@ async function main() {
     "https://images.unsplash.com/photo-1496307042754-b4aa456c4a2d?auto=format&fit=crop&w=1200&q=80",
     "https://images.unsplash.com/photo-1448932223592-d1fc686e76ea?auto=format&fit=crop&w=1200&q=80",
   ];
-  await prisma.advertisement.upsert({
-    where: { id: 1 },
-    update: { title: "Homepage Hero Banner" },
-    create: {
-      title: "Homepage Hero Banner",
-      placement: "home_page_after_pagenation_1",
-      imageUrl: adImageUrls[0],
-      targetUrl: "https://example.com",
-      isActive: true,
-      priority: 10,
-    },
-  });
-  for (let i = 2; i <= 10; i++) {
-    await prisma.advertisement.upsert({
-      where: { id: i },
-      update: { title: `Ad ${i}` },
-      create: {
-        title: `Ad ${i}`,
-        placement:
-          i % 2 === 0 ? "home_page_after_pagenation_2" : "job_list_top",
-        imageUrl: adImageUrls[i % adImageUrls.length],
-        targetUrl: "https://example.com",
-        isActive: i % 3 !== 0,
-        priority: i,
-      },
-    });
-  }
-
-  // Seed sample applications referencing uploaded PDFs (idempotent)
-  const admin = await prisma.user.findUnique({ where: { email: adminEmail } });
-  if (admin && job) {
-    await prisma.jobApplication.upsert({
-      where: { jobId_userId: { jobId: job.id, userId: admin.id } },
-      update: {
-        cvUrl: fs.existsSync(destCv) ? "/uploads/cv.pdf" : null,
-        coverLetter: fs.existsSync(destCover)
-          ? "/uploads/coverletter.pdf"
-          : null,
-      },
-      create: {
-        jobId: job.id,
-        userId: admin.id,
-        fullName: "Seeded Admin",
-        email: adminEmail,
-        cvUrl: fs.existsSync(destCv) ? "/uploads/cv.pdf" : null,
-        coverLetter: fs.existsSync(destCover)
-          ? "/uploads/coverletter.pdf"
-          : null,
-        status: "applied",
-      },
-    });
-  }
-  // Additional job applications for coverage (10 total)
-  if (admin) {
-    const jobs = await prisma.job.findMany({
-      take: 10,
-      orderBy: { id: "asc" },
-    });
-    let idx = 0;
-    for (const j of jobs) {
-      await prisma.jobApplication.upsert({
-        where: { jobId_userId: { jobId: j.id, userId: admin.id } },
-        update: {},
-        create: {
-          jobId: j.id,
-          userId: admin.id,
-          fullName: `Admin Applicant ${++idx}`,
-          email: adminEmail,
-          status: "applied",
-        },
-      });
-    }
-  }
-  if (admin && service) {
-    await prisma.serviceApplication.upsert({
-      where: { serviceId_userId: { serviceId: service.id, userId: admin.id } },
-      update: {
-        cvUrl: fs.existsSync(destCv) ? "/uploads/cv.pdf" : null,
-        coverLetter: fs.existsSync(destCover)
-          ? "/uploads/coverletter.pdf"
-          : null,
-      },
-      create: {
-        serviceId: service.id,
-        userId: admin.id,
-        fullName: "Seeded Admin",
-        email: adminEmail,
-        cvUrl: fs.existsSync(destCv) ? "/uploads/cv.pdf" : null,
-        coverLetter: fs.existsSync(destCover)
-          ? "/uploads/coverletter.pdf"
-          : null,
-        status: "applied",
-      },
-    });
-  }
-  // Additional service applications (ensure ~10)
-  if (admin) {
-    const services = await prisma.service.findMany({
-      take: 10,
-      orderBy: { id: "asc" },
-    });
-    let idx = 0;
-    for (const s of services) {
-      await prisma.serviceApplication.upsert({
-        where: { serviceId_userId: { serviceId: s.id, userId: admin.id } },
-        update: {},
-        create: {
-          serviceId: s.id,
-          userId: admin.id,
-          fullName: `Admin Applicant S${++idx}`,
-          email: adminEmail,
-          status: "applied",
-        },
-      });
-    }
-  }
-
-  // --- Ensure larger dataset: at least 50 of companies, users, jobs, services, and applications ---
-  const TARGET = 50;
-
-  // Refresh lists
-  let allCompanies = await prisma.company.findMany({ orderBy: { id: "asc" } });
-  let allUsers = await prisma.user.findMany({ orderBy: { id: "asc" } });
-  let allJobs = await prisma.job.findMany({ orderBy: { id: "asc" } });
-  let allServices = await prisma.service.findMany({ orderBy: { id: "asc" } });
-
-  // Create companies until TARGET
-  let createdCompanies = 0;
-  while (allCompanies.length < TARGET) {
-    const i = allCompanies.length + 1;
-    const name = `Seed Company ${i}`;
-    const slug = toSlug(`${name}-${i}-${Date.now().toString().slice(-4)}`);
-    // pick a logoUrl from the provided list (use current length as index seed)
-    const logoForNew = logoUrls[allCompanies.length % logoUrls.length];
-    const c = await prisma.company.create({
-      data: {
-        name,
-        slug,
-        website: `https://${slug}.example.com`,
-        logoUrl: logoForNew,
-        industry: "Services",
-        size: "11-50",
-        about: `${name} about`,
-        description: `${name} description`,
-        address: "Seed Address",
-      },
-    });
-    allCompanies.push(c);
-    createdCompanies++;
-    if (createdCompanies > TARGET * 2) break;
-  }
-
-  // Ensure any existing companies that were created without a logoUrl get assigned one from logoUrls
-  allCompanies = await prisma.company.findMany({ orderBy: { id: "asc" } });
-  for (let idx = 0; idx < allCompanies.length; idx++) {
-    const comp = allCompanies[idx];
-    if (!comp.logoUrl) {
-      const newLogo = logoUrls[idx % logoUrls.length];
-      try {
-        await prisma.company.update({
-          where: { id: comp.id },
-          data: { logoUrl: newLogo },
-        });
-      } catch (err) {
-        // ignore per-company failures to avoid blocking seeding
-      }
-    }
-  }
-
-  // Create users (mix of common and company) until TARGET
-  let createdUsers = 0;
-  const commonStart = allUsers.filter((u) => u.role === "common").length;
-  while (allUsers.length < TARGET) {
-    const i = allUsers.length + 1;
-    const email = `seeduser${i}@example.com`;
-    const hash = await bcrypt.hash("password123", 10);
-    // Alternate assigning some users to companies
-    const assignCompany =
-      i % 3 === 0 ? allCompanies[i % allCompanies.length].id : null;
-    const u = await prisma.user.create({
-      data: {
-        email,
-        passwordHash: hash,
-        role: assignCompany ? "company" : "common",
-        name: `Seed User ${i}`,
-        companyId: assignCompany,
-      },
-    });
-    allUsers.push(u);
-    createdUsers++;
-    if (createdUsers > TARGET * 2) break;
-  }
-
-  // Create jobs until TARGET
-  let jobCounter = allJobs.length;
-  const jobTypesArr = [
-    "full_time",
-    "part_time",
-    "contract",
-    "internship",
-    "temporary",
-    "remote",
+  const ads = [
+    { title: "Homepage Hero Banner", placement: "home_page_after_pagenation_1", imageUrl: imageUrls[0], isActive: true, priority: 10 },
+    ...range({ first: 2, last: 10 }).map((i) => ({
+      title: `Ad ${i}`,
+      placement: i % 2 === 0 ? "home_page_after_pagenation_2" : "job_list_top",
+      imageUrl: imageUrls[i % imageUrls.length],
+      isActive: i % 3 !== 0,
+      priority: i,
+    })),
   ];
-  while (allJobs.length < TARGET) {
-    jobCounter++;
-    const title = `Bulk Seed Job ${jobCounter}`;
-    const slug = toSlug(
-      `${title}-${jobCounter}-${Date.now().toString().slice(-4)}`,
+  // Matched by title and created only when missing: admins may have edited existing ads.
+  for (const ad of ads) {
+    await ensure("advertisement", { title: ad.title }, { create: { ...ad, targetUrl: "https://example.com" } });
+  }
+}
+
+async function seedApplications({ admin, adminEmail, users, jobs, services, attachments }) {
+  const ensureJobApplication = (job, user, fullName, update) =>
+    ensure(
+      "jobApplication",
+      { jobId: job.id, userId: user.id },
+      { create: { jobId: job.id, userId: user.id, fullName, email: user.email, status: "applied", ...update }, update },
     );
-    const company = allCompanies[jobCounter % allCompanies.length];
-    const city = cities[jobCounter % cities.length];
-    const created = await prisma.job.create({
-      data: {
-        slug,
-        title,
-        type: jobTypesArr[jobCounter % jobTypesArr.length],
-        location: city?.name || "Kabul",
-        salaryMin: 300 + jobCounter * 10,
-        salaryMax: 800 + jobCounter * 10,
-        currency: "USD",
-        description: `Bulk seeded job ${jobCounter}`,
-        skills: "Node.js,SQL",
-        applyUrl: `https://example.com/jobs/${slug}`,
-        postedAt: new Date(),
-        closingDate: new Date(
-          Date.now() + (30 + jobCounter) * 24 * 60 * 60 * 1000,
-        ),
-        vacancies: 1,
-        experience: experiences[jobCounter % experiences.length],
-        education: educations[jobCounter % educations.length],
-        gender: "any",
-        orgType: "private",
-        status: "published",
-        featured: jobCounter % 5 === 0,
-        cityId: city?.id || null,
-        companyId: company.id,
-      },
-    });
-    allJobs.push(created);
-    // attach a random category
-    const cat = categorySlugs[jobCounter % categorySlugs.length];
-    const catId = categoryBySlug[cat];
-    if (catId) {
-      try {
-        await prisma.jobCategory.create({
-          data: { jobId: created.id, categoryId: catId },
-        });
-      } catch {}
-    }
-    if (allJobs.length > TARGET * 2) break;
-  }
-
-  // Create services until TARGET
-  let svcCounter = allServices.length;
-  const svcTypes = ["procurement", "scholarship"];
-  while (allServices.length < TARGET) {
-    svcCounter++;
-    const title = `Bulk Seed Service ${svcCounter}`;
-    const slug = toSlug(
-      `${title}-${svcCounter}-${Date.now().toString().slice(-4)}`,
+  const ensureServiceApplication = (service, user, fullName, update) =>
+    ensure(
+      "serviceApplication",
+      { serviceId: service.id, userId: user.id },
+      { create: { serviceId: service.id, userId: user.id, fullName, email: user.email, status: "applied", ...update }, update },
     );
-    const company = allCompanies[svcCounter % allCompanies.length];
-    const city = cities[svcCounter % cities.length];
-    const created = await prisma.service.create({
-      data: {
-        slug,
-        title,
-        type: svcTypes[svcCounter % svcTypes.length],
-        description: `Bulk seeded service ${svcCounter}`,
-        organization: `Org ${svcCounter}`,
-        companyId: company.id,
-        cityId: city?.id || null,
-        country: "Afghanistan",
-        category: "General",
-        tags: "seed",
-        eligibility: "Open",
-        status: "published",
-        postedAt: new Date(),
-        closingDate: new Date(
-          Date.now() + (20 + svcCounter) * 24 * 60 * 60 * 1000,
-        ),
-      },
-    });
-    allServices.push(created);
-    if (allServices.length > TARGET * 2) break;
-  }
 
-  // Create job applications until TARGET
-  let createdJobApps = 0;
-  const availableJobs = allJobs.length
-    ? allJobs
-    : await prisma.job.findMany({});
-  const availableUsers = allUsers.length
-    ? allUsers
-    : await prisma.user.findMany({});
-  let jaIdx = 0;
-  while ((await prisma.jobApplication.count()) < TARGET) {
-    const j = availableJobs[jaIdx % availableJobs.length];
-    const u = availableUsers[(jaIdx + 3) % availableUsers.length];
-    try {
-      await prisma.jobApplication.upsert({
-        where: { jobId_userId: { jobId: j.id, userId: u.id } },
-        update: {},
-        create: {
-          jobId: j.id,
-          userId: u.id,
-          fullName: u.name || `Applicant ${u.id}`,
-          email: u.email,
-          status: "applied",
-        },
-      });
-      createdJobApps++;
-    } catch {}
-    jaIdx++;
-    if (createdJobApps > TARGET * 3) break;
+  const adminUser = { id: admin.id, email: adminEmail };
+  await ensureJobApplication(jobs[0], adminUser, "Seeded Admin", attachments);
+  await ensureServiceApplication(services[0], adminUser, "Seeded Admin", attachments);
+  for (const [index, job] of jobs.slice(1, 10).entries()) {
+    await ensureJobApplication(job, adminUser, `Admin Applicant ${index + 2}`);
   }
+  for (const [index, service] of services.slice(1, 10).entries()) {
+    await ensureServiceApplication(service, adminUser, `Admin Applicant S${index + 2}`);
+  }
+  for (const [index, job] of jobs.entries()) {
+    const user = users[(index + 3) % users.length];
+    await ensureJobApplication(job, user, user.name || `Applicant ${user.id}`);
+  }
+  for (const [index, service] of services.entries()) {
+    const user = users[(index + 5) % users.length];
+    await ensureServiceApplication(service, user, user.name || `Applicant ${user.id}`);
+  }
+}
 
-  // Create service applications until TARGET
-  let createdSvcApps = 0;
-  let saIdx = 0;
-  const availableServices = allServices.length
-    ? allServices
-    : await prisma.service.findMany({});
-  while ((await prisma.serviceApplication.count()) < TARGET) {
-    const s = availableServices[saIdx % availableServices.length];
-    const u = availableUsers[(saIdx + 5) % availableUsers.length];
-    try {
-      await prisma.serviceApplication.upsert({
-        where: { serviceId_userId: { serviceId: s.id, userId: u.id } },
-        update: {},
-        create: {
-          serviceId: s.id,
-          userId: u.id,
-          fullName: u.name || `Applicant ${u.id}`,
-          email: u.email,
-          status: "applied",
-        },
-      });
-      createdSvcApps++;
-    } catch {}
-    saIdx++;
-    if (createdSvcApps > TARGET * 3) break;
-  }
+async function main() {
+  const attachments = copySamplePdfs();
+  const cities = await seedCities();
+  const categories = await seedCategories();
+  const companies = await seedCompanies();
+  const { admin, adminEmail, users } = await seedUsers(companies);
+  const jobs = await seedJobs({ companies, cities, categories });
+  const services = await seedServices({ companies, cities });
+  await seedReviews(jobs, users);
+  await seedNotifications(admin, users, companies);
+  await seedAdvertisements();
+  await seedApplications({ admin, adminEmail, users, jobs, services, attachments });
 }
 
 main()
   .then(async () => {
-    console.log("Seed complete");
+    console.log(`Seed complete (seededAt ${runStart.toISOString()})`);
+    for (const line of tally.lines()) console.log(`  ${line}`);
     await prisma.$disconnect();
   })
   .catch(async (e) => {
