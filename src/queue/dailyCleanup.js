@@ -252,7 +252,7 @@ export async function runCleanup(dryRun = false) {
 
 // If run directly, execute once (dryRun=false) and exit
 if (process.argv[1] && process.argv[1].endsWith(path.basename(fileURLToPath(import.meta.url)))) {
-  (async () => {
+  void (async () => {
     const envDry = String(process.env.CLEANUP_DRY_RUN || '').toLowerCase();
     const dryRun = envDry === '1' || envDry === 'true' || envDry === 'yes';
     console.log('Starting daily cleanup (dryRun=' + dryRun + ')');
@@ -264,7 +264,8 @@ if (process.argv[1] && process.argv[1].endsWith(path.basename(fileURLToPath(impo
       process.exitCode = 2;
     } finally {
       await prisma.$disconnect();
-      process.exit(0);
+      // Keep the failure exit code set above so schedulers can see a failed run.
+      process.exit();
     }
   })();
 }
